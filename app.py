@@ -66,6 +66,7 @@ def handle_download_complete():
     if doc_id:
         delete_document(doc_id)
     reset_document_state()
+    st.session_state.pending_toast = "✓ PDF exported successfully!"
 
 
 @st.cache_resource
@@ -167,6 +168,12 @@ if "row_ops" not in st.session_state:
     st.session_state.row_ops = []
 if "preview_bytes" not in st.session_state:
     st.session_state.preview_bytes = None
+if "pending_toast" not in st.session_state:
+    st.session_state.pending_toast = None
+if "pending_highlight_y" not in st.session_state:
+    st.session_state.pending_highlight_y = None
+if "pending_scroll_top" not in st.session_state:
+    st.session_state.pending_scroll_top = False
 
 # Restore session from DB if query_params has doc_id after a sleep/reconnect
 query_doc_id = st.query_params.get("doc_id")
@@ -257,9 +264,23 @@ theme_css = """
         border-color: #94A3B8 !important;
         color: #0F172A !important;
     }
+
+    /* Smooth fade-in for canvas preview on page switches / updates */
+    @keyframes pageFadeIn {
+        from { opacity: 0; transform: translateY(2px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+    iframe[title*="canvas_editor"],
+    [data-testid="stCustomComponentV1"] {
+        animation: pageFadeIn 220ms ease-out;
+    }
 </style>
 """
 st.markdown(theme_css, unsafe_allow_html=True)
+
+if st.session_state.pending_toast:
+    st.toast(st.session_state.pending_toast)
+    st.session_state.pending_toast = None
 
 # Top Header
 st.markdown("<div class='app-title'>📄 PDF Invoice Visual Editor</div>", unsafe_allow_html=True)
@@ -336,6 +357,7 @@ else:
                         st.session_state.preview_bytes = None
                         st.session_state.active_edits = []
                         st.session_state.row_ops = []
+                        st.session_state.pending_toast = "↺ Document reset to original."
                         persist_current_session()
                         st.rerun()
                 with col_r2:
@@ -368,11 +390,13 @@ else:
         with col_p1:
             if st.button("◀ Previous Page", disabled=(st.session_state.current_page_idx <= 0)):
                 st.session_state.current_page_idx -= 1
+                st.session_state.pending_scroll_top = True
                 persist_current_session()
                 st.rerun()
         with col_p2:
             if st.button("Next Page ▶", disabled=(st.session_state.current_page_idx >= total_pages - 1)):
                 st.session_state.current_page_idx += 1
+                st.session_state.pending_scroll_top = True
                 persist_current_session()
                 st.rerun()
         with col_p3:
@@ -388,20 +412,27 @@ else:
                 if st.button("🔄 Reset to Original PDF", use_container_width=True):
                     st.session_state.preview_bytes = None
                     st.session_state.active_edits = []
+                    st.session_state.pending_toast = "↺ Edits cleared; reverted to original PDF."
                     persist_current_session()
                     st.rerun()
 
     # Render Active Page Image
     curr_page = st.session_state.current_page_idx
-    img_page, page_w, page_h = render_pdf_page_image(source_bytes, page_number=curr_page, dpi=160)
-    detected_blocks = extract_page_text_blocks(source_bytes, page_number=curr_page)
-    end_table_rows = detect_end_table_rows(source_bytes, page_number=curr_page)
+    with st.spinner(f"Rendering page {curr_page + 1} of {total_pages}…"):
+        img_page, page_w, page_h = render_pdf_page_image(source_bytes, page_number=curr_page, dpi=160)
+        detected_blocks = extract_page_text_blocks(source_bytes, page_number=curr_page)
+        end_table_rows = detect_end_table_rows(source_bytes, page_number=curr_page)
 
     # Prepare page image base64 for direct interactive visual canvas
     buffered = io.BytesIO()
     img_page.save(buffered, format="PNG")
     img_b64 = base64.b64encode(buffered.getvalue()).decode()
     doc_token = "".join(c for c in (st.session_state.current_pdf_name or "doc") if c.isalnum() or c == '_')
+
+    highlight_y = st.session_state.pending_highlight_y
+    scroll_top = st.session_state.pending_scroll_top
+    st.session_state.pending_highlight_y = None
+    st.session_state.pending_scroll_top = False
 
     # Direct In-Place Visual PDF Canvas Editor
     if detected_blocks:
@@ -412,6 +443,8 @@ else:
             page_width=page_w,
             page_height=page_h,
             theme_mode="light",
+            highlight_y=highlight_y,
+            scroll_top=scroll_top,
             key=f"canvas_editor_p{curr_page}_{doc_token}_{len(st.session_state.active_edits)}_{len(detected_blocks)}"
         )
 
@@ -423,20 +456,24 @@ else:
                 row_data = canvas_result.get("row_data", {})
                 temp_out = DATA_DIR / f"temp_add_row_{int(time.time() * 1000)}.pdf"
                 try:
-                    duplicate_table_row_and_shift(
-                        source_pdf=source_bytes,
-                        page_number=curr_page,
-                        row_data=row_data,
-                        output_path=temp_out
-                    )
+                    with st.spinner(f"Duplicating row on page {curr_page + 1} of {total_pages}…"):
+                        duplicate_table_row_and_shift(
+                            source_pdf=source_bytes,
+                            page_number=curr_page,
+                            row_data=row_data,
+                            output_path=temp_out
+                        )
                     if temp_out.exists():
                         new_pdf_bytes = temp_out.read_bytes()
                         st.session_state.current_pdf_bytes = new_pdf_bytes
                         st.session_state.preview_bytes = None
                         st.session_state.active_edits = []
                         st.session_state.row_ops.append({"page": curr_page, "row_data": row_data})
+                        st.session_state.pending_highlight_y = float(
+                            row_data.get("btn_y", row_data.get("y0", 0))
+                        )
+                        st.session_state.pending_toast = "✓ Row duplicated! Click any new cell to edit."
                         persist_current_session()
-                        st.toast("✓ New row added successfully! You can now click and edit the new cells.")
                 finally:
                     if temp_out.exists():
                         try:
@@ -467,17 +504,18 @@ else:
                         processed_edits.append(ed)
 
                     temp_out = DATA_DIR / f"temp_canvas_edit_{int(time.time())}.pdf"
-                    apply_edits_and_export(
-                        source_pdf=source_bytes,
-                        edits=processed_edits,
-                        output_path=temp_out
-                    )
+                    with st.spinner(f"Applying {len(processed_edits)} edit(s) to page {curr_page + 1} of {total_pages}…"):
+                        apply_edits_and_export(
+                            source_pdf=source_bytes,
+                            edits=processed_edits,
+                            output_path=temp_out
+                        )
                     st.session_state.preview_bytes = temp_out.read_bytes()
                     st.session_state.active_edits.extend(processed_edits)
                     if temp_out.exists():
                         temp_out.unlink()
+                    st.session_state.pending_toast = f"✓ {len(processed_edits)} edit(s) applied to PDF!"
                     persist_current_session()
-                    st.toast(f"✓ {len(processed_edits)} edits applied directly to PDF!")
                     st.rerun()
     else:
         st.info("ℹ️ No editable vector text elements were detected on this page.")
