@@ -274,12 +274,34 @@ theme_css = """
     [data-testid="stCustomComponentV1"] {
         animation: pageFadeIn 220ms ease-out;
     }
+
+    /* Toast styling: larger green thumb icon alongside text */
+    [data-testid="stToast"] [data-testid="stIconMaterial"],
+    [data-testid="stToast"] [data-testid="stIconEmoji"] {
+        color: #10B981 !important;
+        font-size: 28px !important;
+        line-height: 1 !important;
+    }
+    [data-testid="stToast"] [data-testid="stIconMaterial"] svg {
+        width: 28px !important;
+        height: 28px !important;
+        fill: #10B981 !important;
+    }
+    [data-testid="stToast"] p {
+        font-size: 14px !important;
+        font-weight: 600 !important;
+        color: #0F172A !important;
+    }
 </style>
 """
 st.markdown(theme_css, unsafe_allow_html=True)
 
 if st.session_state.pending_toast:
-    st.toast(st.session_state.pending_toast)
+    toast_payload = st.session_state.pending_toast
+    if isinstance(toast_payload, dict):
+        st.toast(toast_payload["message"], icon=toast_payload.get("icon"))
+    else:
+        st.toast(toast_payload)
     st.session_state.pending_toast = None
 
 # Top Header
@@ -514,7 +536,10 @@ else:
                     st.session_state.active_edits.extend(processed_edits)
                     if temp_out.exists():
                         temp_out.unlink()
-                    st.session_state.pending_toast = f"✓ {len(processed_edits)} edit(s) applied to PDF!"
+                    st.session_state.pending_toast = {
+                        "message": f"{len(processed_edits)} edit(s) applied to PDF!",
+                        "icon": ":material/thumb_up:",
+                    }
                     persist_current_session()
                     st.rerun()
     else:
