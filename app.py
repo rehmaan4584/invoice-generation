@@ -1,3 +1,4 @@
+import utils.session
 import os
 import sys
 import time
@@ -22,6 +23,7 @@ import importlib
 import pdf_engine
 importlib.reload(pdf_engine)
 from pdf_engine import (
+import utils.transport
     get_pdf_page_count,
     render_pdf_page_image,
     extract_page_text_blocks,

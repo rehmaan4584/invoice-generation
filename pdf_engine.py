@@ -267,14 +267,46 @@ def apply_edits_and_export(
             continue
         page = doc[p_idx]
 
-        # Step 1: Cleanly wipe and redact old text from all edit rectangles on this page
-        for ed in p_edits:
-            orig_rect = fitz.Rect(ed["rect"])
-            edit_type = ed.get("type", "replace")
+        # Step 1: Cleanly wipe and redact old text from all edit rectangles on this page.
+        # Clamp each redaction rect against neighboring non-edited text lines so tight
+        # vertical line spacing (e.g. shipping labels) never clips the line above or below.
+        existing_line_rects: List[fitz.Rect] = []
+        try:
+            for blk in page.get_text("dict").get("blocks", []):
+                if blk.get("type") == 0:
+                    for ln in blk.get("lines", []):
+                        existing_line_rects.append(fitz.Rect(ln["bbox"]))
+        except Exception:
+            pass
+
+        edit_rects = [fitz.Rect(ed["rect"]) for ed in p_edits]
+        for orig_rect in edit_rects:
+            pad_y = min(1.5, orig_rect.height * 0.15)
+            r_y0 = orig_rect.y0 + pad_y
+            r_y1 = max(r_y0 + 1.0, orig_rect.y1 - pad_y)
+            orig_cy = (orig_rect.y0 + orig_rect.y1) / 2.0
+
+            for other in existing_line_rects:
+                # Skip if this line is itself one of the edited rects
+                if any(abs(other.y0 - er.y0) < 1.5 and abs(other.x0 - er.x0) < 2.0 for er in edit_rects):
+                    continue
+                # Only clamp against horizontally overlapping neighbors
+                if other.x0 < orig_rect.x1 and other.x1 > orig_rect.x0:
+                    other_cy = (other.y0 + other.y1) / 2.0
+                    if other_cy > orig_cy:
+                        r_y1 = min(r_y1, other.y0 - 0.5)
+                    elif other_cy < orig_cy:
+                        r_y0 = max(r_y0, other.y1 + 0.5)
+
+            if r_y1 <= r_y0:
+                r_y0 = orig_cy - 0.5
+                r_y1 = orig_cy + 0.5
+
+            redact_rect = fitz.Rect(orig_rect.x0, r_y0, orig_rect.x1, r_y1)
             # Mask the original text area cleanly
-            page.draw_rect(orig_rect, color=(1, 1, 1), fill=(1, 1, 1), width=0)
+            page.draw_rect(redact_rect, color=(1, 1, 1), fill=(1, 1, 1), width=0)
             try:
-                page.add_redact_annot(orig_rect, fill=(1, 1, 1))
+                page.add_redact_annot(redact_rect, fill=(1, 1, 1))
             except Exception:
                 pass
 
