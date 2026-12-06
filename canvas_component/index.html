@@ -128,13 +128,13 @@
     border: 1px solid rgba(37, 99, 235, 0.7);
     background: rgba(37, 99, 235, 0.08);
     box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
-    z-index: 25;
+    z-index: 35;
   }
   .overlay-box.modified {
     border: 1.5px solid #2563EB;
     background: #FFFFFF;
     box-shadow: 0 1px 4px rgba(37, 99, 235, 0.2);
-    z-index: 30;
+    z-index: 20;
   }
   .overlay-box.active {
     cursor: text;
@@ -440,15 +440,13 @@
 
         input.addEventListener("keydown", (e) => {
           if (e.key === "Enter") {
-            commitInput();
+            e.preventDefault();
+            e.stopPropagation();
             input.blur();
           } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
             input.value = blk.text;
-            box.classList.remove("active");
-            box.classList.remove("modified");
-            box.style.width = baseWidth + "%";
-            delete modifiedValues[blk.id];
-            updateHeaderState();
             input.blur();
           }
         });
