@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from datetime import datetime
 
@@ -16,6 +17,7 @@ CANVAS_DIR = Path(__file__).resolve().parent / "canvas_component"
 canvas_editor_component = components.declare_component("canvas_editor", path=str(CANVAS_DIR))
 
 from config import DATA_DIR
+from database import init_db, save_document, load_document, delete_document, cleanup_expired_documents
 import importlib
 import pdf_engine
 importlib.reload(pdf_engine)
@@ -39,13 +41,18 @@ st.set_page_config(
 
 def reset_document_state():
     """Completely resets active document and purges all cached input fields."""
+    st.session_state.doc_id = None
     st.session_state.current_pdf_bytes = None
     st.session_state.original_pdf_bytes = None
     st.session_state.current_pdf_name = None
     st.session_state.current_page_idx = 0
     st.session_state.active_edits = []
+    st.session_state.row_ops = []
     st.session_state.preview_bytes = None
     st.session_state["uploaded_via_uploader"] = False
+
+    if "doc_id" in st.query_params:
+        del st.query_params["doc_id"]
 
     # Purge any cached input keys
     keys_to_clear = [k for k in list(st.session_state.keys()) if k.startswith("input_")]
@@ -53,7 +60,99 @@ def reset_document_state():
         del st.session_state[k]
 
 
+def handle_download_complete():
+    """Delete the persisted DB row once the user downloads the final PDF, then reset state."""
+    doc_id = st.session_state.get("doc_id")
+    if doc_id:
+        delete_document(doc_id)
+    reset_document_state()
+
+
+@st.cache_resource
+def ensure_db_initialized() -> bool:
+    """Initialize database schema and purge expired rows once per server process."""
+    init_db()
+    cleanup_expired_documents(hours=24)
+    return True
+
+
+def build_edit_state() -> dict:
+    """Build serializable edit state for persistence."""
+    return {
+        "pdf_name": st.session_state.current_pdf_name,
+        "page_idx": st.session_state.current_page_idx,
+        "active_edits": st.session_state.active_edits,
+        "row_ops": st.session_state.row_ops,
+    }
+
+
+def persist_current_session() -> None:
+    """Save the active document and edit state to Postgres if doc_id is set."""
+    if st.session_state.get("doc_id") and st.session_state.get("original_pdf_bytes") is not None:
+        save_document(
+            st.session_state.doc_id,
+            st.session_state.original_pdf_bytes,
+            build_edit_state(),
+        )
+
+
+def restore_session_from_db(doc_id: str) -> bool:
+    """Restore document bytes and edit state from Postgres into session_state."""
+    loaded = load_document(doc_id)
+    if loaded is None:
+        return False
+
+    orig_bytes, edit_state = loaded
+    row_ops = list(edit_state.get("row_ops") or [])
+    active_edits = list(edit_state.get("active_edits") or [])
+
+    curr_bytes = orig_bytes
+    for op in row_ops:
+        temp_row = DATA_DIR / f"temp_restore_row_{int(time.time() * 1000)}.pdf"
+        try:
+            duplicate_table_row_and_shift(
+                source_pdf=curr_bytes,
+                page_number=int(op.get("page", 0)),
+                row_data=op.get("row_data", {}),
+                output_path=temp_row,
+            )
+            if temp_row.exists():
+                curr_bytes = temp_row.read_bytes()
+        finally:
+            if temp_row.exists():
+                temp_row.unlink(missing_ok=True)
+
+    preview_bytes = None
+    if active_edits:
+        temp_edit = DATA_DIR / f"temp_restore_edit_{int(time.time() * 1000)}.pdf"
+        try:
+            apply_edits_and_export(
+                source_pdf=curr_bytes,
+                edits=active_edits,
+                output_path=temp_edit,
+            )
+            if temp_edit.exists():
+                preview_bytes = temp_edit.read_bytes()
+        finally:
+            if temp_edit.exists():
+                temp_edit.unlink(missing_ok=True)
+
+    st.session_state.doc_id = doc_id
+    st.session_state.original_pdf_bytes = orig_bytes
+    st.session_state.current_pdf_bytes = curr_bytes
+    st.session_state.current_pdf_name = edit_state.get("pdf_name") or "invoice.pdf"
+    st.session_state.current_page_idx = int(edit_state.get("page_idx", 0))
+    st.session_state.row_ops = row_ops
+    st.session_state.active_edits = active_edits
+    st.session_state.preview_bytes = preview_bytes
+    return True
+
+
+ensure_db_initialized()
+
 # Session State Initialization
+if "doc_id" not in st.session_state:
+    st.session_state.doc_id = None
 if "current_pdf_bytes" not in st.session_state:
     st.session_state.current_pdf_bytes = None
 if "original_pdf_bytes" not in st.session_state:
@@ -64,8 +163,16 @@ if "current_page_idx" not in st.session_state:
     st.session_state.current_page_idx = 0
 if "active_edits" not in st.session_state:
     st.session_state.active_edits = []
+if "row_ops" not in st.session_state:
+    st.session_state.row_ops = []
 if "preview_bytes" not in st.session_state:
     st.session_state.preview_bytes = None
+
+# Restore session from DB if query_params has doc_id after a sleep/reconnect
+query_doc_id = st.query_params.get("doc_id")
+if query_doc_id and st.session_state.current_pdf_bytes is None:
+    if not restore_session_from_db(query_doc_id):
+        del st.query_params["doc_id"]
 
 # Custom Styling: Clean, Modern Light Theme (No Dark Mode)
 theme_css = """
@@ -176,13 +283,18 @@ if st.session_state.current_pdf_bytes is None:
     if uploaded_pdf is not None:
         reset_document_state()
         new_bytes = uploaded_pdf.read()
+        new_doc_id = str(uuid.uuid4())
+        st.session_state.doc_id = new_doc_id
         st.session_state.current_pdf_bytes = new_bytes
         st.session_state.original_pdf_bytes = new_bytes
         st.session_state.current_pdf_name = uploaded_pdf.name
         st.session_state.current_page_idx = 0
         st.session_state.active_edits = []
+        st.session_state.row_ops = []
         st.session_state.preview_bytes = None
         st.session_state["uploaded_via_uploader"] = True
+        persist_current_session()
+        st.query_params["doc_id"] = new_doc_id
         st.rerun()
 
 # Screen State 2: Direct Visual Editor Canvas & Download
@@ -223,6 +335,8 @@ else:
                         st.session_state.current_pdf_bytes = st.session_state.original_pdf_bytes
                         st.session_state.preview_bytes = None
                         st.session_state.active_edits = []
+                        st.session_state.row_ops = []
+                        persist_current_session()
                         st.rerun()
                 with col_r2:
                     if st.button("❌ Close", use_container_width=True, help="Discard file and return to upload screen"):
@@ -243,7 +357,7 @@ else:
                 type="primary",
                 use_container_width=True,
                 key="top_dl_pdf_btn",
-                on_click=reset_document_state
+                on_click=handle_download_complete
             )
 
     st.markdown("---")
@@ -254,10 +368,12 @@ else:
         with col_p1:
             if st.button("◀ Previous Page", disabled=(st.session_state.current_page_idx <= 0)):
                 st.session_state.current_page_idx -= 1
+                persist_current_session()
                 st.rerun()
         with col_p2:
             if st.button("Next Page ▶", disabled=(st.session_state.current_page_idx >= total_pages - 1)):
                 st.session_state.current_page_idx += 1
+                persist_current_session()
                 st.rerun()
         with col_p3:
             st.markdown(
@@ -272,6 +388,7 @@ else:
                 if st.button("🔄 Reset to Original PDF", use_container_width=True):
                     st.session_state.preview_bytes = None
                     st.session_state.active_edits = []
+                    persist_current_session()
                     st.rerun()
 
     # Render Active Page Image
@@ -317,6 +434,8 @@ else:
                         st.session_state.current_pdf_bytes = new_pdf_bytes
                         st.session_state.preview_bytes = None
                         st.session_state.active_edits = []
+                        st.session_state.row_ops.append({"page": curr_page, "row_data": row_data})
+                        persist_current_session()
                         st.toast("✓ New row added successfully! You can now click and edit the new cells.")
                 finally:
                     if temp_out.exists():
@@ -357,6 +476,7 @@ else:
                     st.session_state.active_edits.extend(processed_edits)
                     if temp_out.exists():
                         temp_out.unlink()
+                    persist_current_session()
                     st.toast(f"✓ {len(processed_edits)} edits applied directly to PDF!")
                     st.rerun()
     else:
