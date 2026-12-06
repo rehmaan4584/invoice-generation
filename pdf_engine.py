@@ -55,11 +55,50 @@ CARLITO_REG = FONTS_DIR / "Carlito-Regular.ttf"
 CARLITO_BOLD = FONTS_DIR / "Carlito-Bold.ttf"
 
 
+BASE14_FONTS = {
+    "helv", "hebo", "heit", "hebi",
+    "tiro", "tibo", "tiit", "tibi",
+    "cour", "cobo", "coit", "cobi",
+}
+
+
+def _resolve_insert_font(
+    font_name: str,
+    has_carlito: bool,
+    fn_reg: str,
+    fn_bold: str,
+) -> Tuple[str, fitz.Font]:
+    """Select the embedded Carlito font only for Carlito/Calibri blocks; otherwise use the matched Base-14 font."""
+    name = (font_name or "helv").lower()
+    is_bold = "bold" in name or name.endswith("bo") or name.endswith("bi")
+
+    if name.startswith("carlito"):
+        if has_carlito:
+            use_fn = fn_bold if is_bold else fn_reg
+            measure = fitz.Font(fontfile=str(CARLITO_BOLD if is_bold else CARLITO_REG))
+            return use_fn, measure
+        fallback = "hebo" if is_bold else "helv"
+        return fallback, fitz.Font(fontname=fallback)
+
+    if name in BASE14_FONTS:
+        return name, fitz.Font(fontname=name)
+
+    fallback = "hebo" if is_bold else "helv"
+    return fallback, fitz.Font(fontname=fallback)
+
+
 def map_pdf_font_to_standard(raw_font_name: str, flags: int) -> str:
     """Maps extracted PDF font names to precise fonts (including Carlito/Calibri and standard 14)."""
     name = (raw_font_name or "").lower()
     # PyMuPDF font flags bitmask: bit 4 (16) = bold, bit 5 (32) = italic (bit 1 is subscript)
-    is_bold = "bold" in name or "heavy" in name or "black" in name or bool(flags & 16)
+    is_bold = (
+        "bold" in name
+        or "heavy" in name
+        or "black" in name
+        or "semibold" in name
+        or "demi" in name
+        or bool(flags & 16)
+    )
     is_italic = "italic" in name or "oblique" in name or "slanted" in name or bool(flags & 32)
 
     if "carlito" in name or "calibri" in name:
@@ -266,7 +305,7 @@ def apply_edits_and_export(
                 line_spacing = max(font_size * 1.2, 12.0)
                 font_name = str(ed.get("font_name", "helv")).lower()
                 font_color = ed.get("font_color", (0.05, 0.05, 0.05))
-                is_bold_font = "bold" in font_name or "bo" in font_name or "hebo" in font_name
+                use_fn, measure_font = _resolve_insert_font(font_name, has_carlito, fn_reg, fn_bold)
 
                 base_y = float(ed.get("baseline_y") or (orig_rect.y0 + (font_size * 0.85)))
                 for i, line in enumerate(lines):
@@ -277,7 +316,6 @@ def apply_edits_and_export(
                     is_numeric_val = any(c.isdigit() for c in line) and not any(c.isalpha() for c in line)
                     if is_numeric_val and orig_rect.width > 0:
                         try:
-                            measure_font = fitz.Font(fontfile=str(CARLITO_BOLD if is_bold_font else CARLITO_REG)) if has_carlito else fitz.Font(fontname="helv")
                             line_w = measure_font.text_length(line, fontsize=font_size)
                             orig_center_x = (orig_rect.x0 + orig_rect.x1) / 2.0
                             insert_x = round(orig_center_x - (line_w / 2.0), 2)
@@ -286,24 +324,13 @@ def apply_edits_and_export(
                     else:
                         insert_x = orig_rect.x0
 
-                    if has_carlito:
-                        use_fn = fn_bold if is_bold_font else fn_reg
-                        page.insert_text(
-                            (insert_x, current_y),
-                            line,
-                            fontsize=font_size,
-                            fontname=use_fn,
-                            color=font_color
-                        )
-                    else:
-                        use_fn = "helv-bold" if is_bold_font else "helv"
-                        page.insert_text(
-                            (insert_x, current_y),
-                            line,
-                            fontsize=font_size,
-                            fontname=use_fn,
-                            color=font_color
-                        )
+                    page.insert_text(
+                        (insert_x, current_y),
+                        line,
+                        fontsize=font_size,
+                        fontname=use_fn,
+                        color=font_color
+                    )
 
     # Save modified PDF with compression
     doc.save(str(out_path), garbage=4, deflate=True)
@@ -604,27 +631,20 @@ def duplicate_table_row_and_shift(
         # 6. Insert cloned text blocks into the new gap
         for b, insert_x, insert_y in cloned_blocks:
             font_size = float(b.get('font_size', 10.0))
-            is_bold = 'bold' in str(b.get('font_name', '')).lower() or 'bo' in str(b.get('font_name', '')).lower()
             font_color = b.get('font_color', (0.05, 0.05, 0.05))
-
-            if has_carlito:
-                use_fn = fn_bold if is_bold else fn_reg
-                new_page.insert_text(
-                    (insert_x, insert_y),
-                    b['text'],
-                    fontsize=font_size,
-                    fontname=use_fn,
-                    color=font_color
-                )
-            else:
-                use_fn = "helv-bold" if is_bold else "helv"
-                new_page.insert_text(
-                    (insert_x, insert_y),
-                    b['text'],
-                    fontsize=font_size,
-                    fontname=use_fn,
-                    color=font_color
-                )
+            use_fn, _ = _resolve_insert_font(
+                str(b.get('font_name', 'helv')),
+                has_carlito,
+                fn_reg,
+                fn_bold,
+            )
+            new_page.insert_text(
+                (insert_x, insert_y),
+                b['text'],
+                fontsize=font_size,
+                fontname=use_fn,
+                color=font_color
+            )
 
     new_doc.save(str(out_path), garbage=4, deflate=True)
     new_doc.close()
