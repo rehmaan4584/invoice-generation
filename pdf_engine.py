@@ -1,10 +1,11 @@
 import io
+import re
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional, Union
 import pymupdf as fitz
 from PIL import Image
-from config import DATA_DIR
+from config import DATA_DIR, BASE_DIR
 
 
 def get_pdf_document(pdf_input: Union[str, Path, bytes]) -> fitz.Document:
@@ -243,7 +244,8 @@ def extract_page_text_blocks(
 def apply_edits_and_export(
     source_pdf: Union[str, Path, bytes],
     edits: List[Dict[str, Any]],
-    output_path: Union[str, Path]
+    output_path: Union[str, Path],
+    card_swaps: Optional[List[Dict[str, Any]]] = None,
 ) -> Path:
     """
     Applies in-place edits cleanly:
@@ -363,6 +365,9 @@ def apply_edits_and_export(
                         fontname=use_fn,
                         color=font_color
                     )
+
+    if card_swaps:
+        apply_card_brand_swaps(doc, card_swaps)
 
     # Save modified PDF with compression
     doc.save(str(out_path), garbage=4, deflate=True)
@@ -682,3 +687,354 @@ def duplicate_table_row_and_shift(
     new_doc.close()
     doc.close()
     return out_path
+
+
+CARD_LOGO_DIR = BASE_DIR / "assets" / "cards"
+CARD_LOGO_PATHS = {
+    "visa": CARD_LOGO_DIR / "visa.png",
+    "mastercard": CARD_LOGO_DIR / "mastercard.png",
+}
+CARD_BRAND_PATTERNS = [
+    (re.compile(r"(?<![A-Za-z0-9])master\s*card", re.IGNORECASE), "mastercard"),
+    (re.compile(r"(?<![A-Za-z0-9])visa(?:\s*card)?", re.IGNORECASE), "visa"),
+]
+
+
+def get_card_logo_path(brand: str) -> Path:
+    """Return the local PNG path for a supported card brand."""
+    key = (brand or "").strip().lower()
+    path = CARD_LOGO_PATHS.get(key)
+    if path is None or not path.exists():
+        raise FileNotFoundError(f"Card logo not found for brand: {brand}")
+    return path
+
+
+def _normalize_brand(value: str) -> str:
+    text = re.sub(r"\s+", " ", (value or "").strip().lower())
+    if "master" in text:
+        return "mastercard"
+    if "visa" in text:
+        return "visa"
+    return ""
+
+
+def _rects_overlap(a: List[float], b: List[float], iou_threshold: float = 0.25) -> bool:
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0:
+        return False
+    area_a = max(0.1, (ax1 - ax0) * (ay1 - ay0))
+    area_b = max(0.1, (bx1 - bx0) * (by1 - by0))
+    return (inter / min(area_a, area_b)) >= iou_threshold
+
+
+def _substring_rect(line_rect: List[float], line_text: str, start: int, end: int) -> List[float]:
+    x0, y0, x1, y1 = line_rect
+    n = max(len(line_text), 1)
+    start = max(0, min(start, n))
+    end = max(start + 1, min(end, n))
+    width = max(x1 - x0, 1.0)
+    return [
+        round(x0 + (start / n) * width, 1),
+        round(y0, 1),
+        round(x0 + (end / n) * width, 1),
+        round(y1, 1),
+    ]
+
+
+def _card_option_from_match(
+    page_number: int,
+    brand: str,
+    text: str,
+    rect: List[float],
+    idx: int,
+) -> Dict[str, Any]:
+    return {
+        "id": f"card_{page_number}_{idx}",
+        "page": page_number,
+        "brand": brand,
+        "text": text,
+        "x0": rect[0],
+        "y0": rect[1],
+        "x1": rect[2],
+        "y1": rect[3],
+        "text_rect": rect,
+        "cover_rect": None,
+    }
+
+
+def _detect_cards_from_text_lines(
+    lines: List[Dict[str, Any]],
+    page_number: int,
+) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    for line in lines:
+        line_text = str(line.get("text") or "")
+        line_rect = [
+            float(line["x0"]),
+            float(line["y0"]),
+            float(line["x1"]),
+            float(line["y1"]),
+        ]
+        for pattern, brand in CARD_BRAND_PATTERNS:
+            for match in pattern.finditer(line_text):
+                rect = _substring_rect(line_rect, line_text, match.start(), match.end())
+                rect = [
+                    round(rect[0] - 1.0, 1),
+                    round(rect[1] - 0.6, 1),
+                    round(rect[2] + 1.0, 1),
+                    round(rect[3] + 0.6, 1),
+                ]
+                if any(_rects_overlap(rect, existing["text_rect"]) for existing in found):
+                    continue
+                found.append(
+                    _card_option_from_match(
+                        page_number,
+                        brand,
+                        match.group(0),
+                        rect,
+                        len(found),
+                    )
+                )
+    return _dedupe_nearby_cards(found)
+
+
+def _dedupe_nearby_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge same-brand labels that sit on the same payment line."""
+    kept: List[Dict[str, Any]] = []
+    for card in cards:
+        merged = False
+        cy = (card["y0"] + card["y1"]) / 2.0
+        for existing in kept:
+            if existing["brand"] != card["brand"]:
+                continue
+            ey = (existing["y0"] + existing["y1"]) / 2.0
+            gap_x = max(0.0, max(existing["x0"], card["x0"]) - min(existing["x1"], card["x1"]))
+            close_vertically = abs(cy - ey) <= 16 or _rects_overlap(existing["text_rect"], card["text_rect"], 0.05)
+            if close_vertically and gap_x <= 14:
+                x0 = min(existing["x0"], card["x0"])
+                y0 = min(existing["y0"], card["y0"])
+                x1 = max(existing["x1"], card["x1"])
+                y1 = max(existing["y1"], card["y1"])
+                existing.update({
+                    "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    "text_rect": [x0, y0, x1, y1],
+                    "text": existing["text"] if len(existing.get("text", "")) >= len(card.get("text", "")) else card.get("text", ""),
+                })
+                merged = True
+                break
+        if not merged:
+            kept.append(card)
+    for idx, card in enumerate(kept):
+        card["id"] = f"card_{card['page']}_{idx}"
+    return kept
+
+
+def _vector_text_lines(page: fitz.Page) -> List[Dict[str, Any]]:
+    lines: List[Dict[str, Any]] = []
+    page_dict = page.get_text("dict")
+    for block in page_dict.get("blocks", []):
+        if "lines" not in block:
+            continue
+        for line in block["lines"]:
+            text = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+            if not text:
+                continue
+            bbox = line.get("bbox", [0, 0, 0, 0])
+            lines.append({
+                "text": text,
+                "x0": float(bbox[0]),
+                "y0": float(bbox[1]),
+                "x1": float(bbox[2]),
+                "y1": float(bbox[3]),
+            })
+    return lines
+
+
+def detect_card_options(
+    pdf_input: Union[str, Path, bytes],
+    page_number: int = 0,
+) -> List[Dict[str, Any]]:
+    """Find Visa / Mastercard payment labels from embedded PDF text."""
+    doc = get_pdf_document(pdf_input)
+    if page_number < 0 or page_number >= len(doc):
+        doc.close()
+        return []
+
+    page = doc[page_number]
+    lines = _vector_text_lines(page)
+    doc.close()
+    return _detect_cards_from_text_lines(lines, page_number)
+
+
+def _fit_logo_rect(text_rect: fitz.Rect, brand: str, page_rect: fitz.Rect) -> fitz.Rect:
+    logo_path = get_card_logo_path(brand)
+    with Image.open(logo_path) as im:
+        aspect = (im.width / im.height) if im.height else 1.6
+
+    target_h = max(11.0, min(20.0, text_rect.height * 1.12))
+    target_w = target_h * aspect
+    if target_w > 86:
+        target_w = 86.0
+        target_h = target_w / aspect
+
+    x0 = text_rect.x0
+    cy = (text_rect.y0 + text_rect.y1) / 2.0
+    y0 = cy - (target_h / 2.0)
+    logo_rect = fitz.Rect(x0, y0, x0 + target_w, y0 + target_h)
+    # Keep the logo on the original label line so nearby rows stay intact.
+    if logo_rect.y0 < text_rect.y0 - 1.0:
+        logo_rect.y0 = text_rect.y0 - 1.0
+        logo_rect.y1 = logo_rect.y0 + target_h
+    if logo_rect.y1 > text_rect.y1 + 1.2:
+        logo_rect.y1 = text_rect.y1 + 1.2
+        logo_rect.y0 = logo_rect.y1 - target_h
+
+    if logo_rect.x1 > page_rect.x1 - 4:
+        shift = logo_rect.x1 - (page_rect.x1 - 4)
+        logo_rect.x0 -= shift
+        logo_rect.x1 -= shift
+    if logo_rect.y0 < page_rect.y0 + 2:
+        logo_rect.y1 += (page_rect.y0 + 2) - logo_rect.y0
+        logo_rect.y0 = page_rect.y0 + 2
+    if logo_rect.y1 > page_rect.y1 - 2:
+        logo_rect.y0 -= logo_rect.y1 - (page_rect.y1 - 2)
+        logo_rect.y1 = page_rect.y1 - 2
+    return logo_rect
+
+
+def compute_card_cover_rect(
+    text_rect: List[float],
+    brand: str,
+    page_width: float,
+    page_height: float,
+    previous_cover: Optional[List[float]] = None,
+) -> List[float]:
+    """Return the whiteout rectangle needed to replace a card label with a logo."""
+    page_rect = fitz.Rect(0, 0, page_width, page_height)
+    base = fitz.Rect(previous_cover or text_rect)
+    logo_rect = _fit_logo_rect(fitz.Rect(text_rect), brand, page_rect)
+    cover = fitz.Rect(base)
+    cover |= fitz.Rect(text_rect)
+    cover |= logo_rect
+    pad = 0.9
+    cover.x0 = max(page_rect.x0, cover.x0 - pad)
+    cover.y0 = max(page_rect.y0, cover.y0 - pad)
+    cover.x1 = min(page_rect.x1, cover.x1 + pad)
+    cover.y1 = min(page_rect.y1, cover.y1 + pad)
+    return [round(cover.x0, 1), round(cover.y0, 1), round(cover.x1, 1), round(cover.y1, 1)]
+
+
+def _sample_cover_fill(page: fitz.Page, cover: fitz.Rect) -> Tuple[float, float, float]:
+    """Sample nearby background color so the logo cover blends with the page."""
+    sample = fitz.Rect(cover)
+    sample.x0 = max(page.rect.x0, cover.x0 - 8)
+    sample.y0 = max(page.rect.y0, cover.y0 - 8)
+    sample.x1 = min(page.rect.x1, cover.x1 + 8)
+    sample.y1 = min(page.rect.y1, cover.y1 + 8)
+    try:
+        pix = page.get_pixmap(clip=sample, dpi=90, alpha=False)
+        img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+        w, h = img.size
+        pixels = []
+        for x, y in (
+            (1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2),
+            (w // 2, 1), (w // 2, h - 2), (1, h // 2), (w - 2, h // 2),
+        ):
+            if 0 <= x < w and 0 <= y < h:
+                pixels.append(img.getpixel((x, y)))
+        if not pixels:
+            return (1.0, 1.0, 1.0)
+        r = sorted(p[0] for p in pixels)[len(pixels) // 2] / 255.0
+        g = sorted(p[1] for p in pixels)[len(pixels) // 2] / 255.0
+        b = sorted(p[2] for p in pixels)[len(pixels) // 2] / 255.0
+        return (r, g, b)
+    except Exception:
+        return (1.0, 1.0, 1.0)
+
+
+def apply_card_brand_swaps(doc: fitz.Document, card_swaps: List[Dict[str, Any]]) -> None:
+    """White-out the detected card label and stamp the chosen Visa/Mastercard logo."""
+    swaps_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for swap in card_swaps:
+        swaps_by_page.setdefault(int(swap.get("page", 0)), []).append(swap)
+
+    for page_idx, page_swaps in swaps_by_page.items():
+        if page_idx < 0 or page_idx >= len(doc):
+            continue
+        page = doc[page_idx]
+        for swap in page_swaps:
+            brand = _normalize_brand(str(swap.get("brand", "")))
+            if brand not in CARD_LOGO_PATHS:
+                continue
+            text_rect = swap.get("text_rect") or swap.get("rect")
+            if not text_rect or len(text_rect) != 4:
+                continue
+            cover = compute_card_cover_rect(
+                text_rect=list(text_rect),
+                brand=brand,
+                page_width=page.rect.width,
+                page_height=page.rect.height,
+                previous_cover=swap.get("cover_rect"),
+            )
+            fill = _sample_cover_fill(page, fitz.Rect(cover))
+            page.draw_rect(fitz.Rect(cover), color=fill, fill=fill, width=0)
+            logo_rect = _fit_logo_rect(fitz.Rect(text_rect), brand, page.rect)
+            page.insert_image(
+                logo_rect,
+                filename=str(get_card_logo_path(brand)),
+                keep_proportion=True,
+                overlay=True,
+            )
+
+
+def merge_card_options_with_swaps(
+    detected: List[Dict[str, Any]],
+    card_swaps: List[Dict[str, Any]],
+    page_number: int,
+) -> List[Dict[str, Any]]:
+    """Keep previously applied card logos selectable even after the text label is covered."""
+    merged = [dict(item) for item in detected]
+    for swap in card_swaps:
+        if int(swap.get("page", -1)) != page_number:
+            continue
+        text_rect = swap.get("text_rect") or [
+            swap.get("x0", 0), swap.get("y0", 0), swap.get("x1", 0), swap.get("y1", 0)
+        ]
+        cover_rect = swap.get("cover_rect") or text_rect
+        already = False
+        for item in merged:
+            if _rects_overlap(item["text_rect"], text_rect) or _rects_overlap(item["text_rect"], cover_rect):
+                item["brand"] = _normalize_brand(swap.get("brand", item.get("brand", ""))) or item.get("brand")
+                item["cover_rect"] = cover_rect
+                item["x0"], item["y0"], item["x1"], item["y1"] = cover_rect
+                already = True
+                break
+        if not already:
+            merged.append({
+                "id": swap.get("id") or f"card_{page_number}_{len(merged)}",
+                "page": page_number,
+                "brand": _normalize_brand(swap.get("brand", "")),
+                "text": swap.get("original_text") or swap.get("text") or "",
+                "x0": cover_rect[0],
+                "y0": cover_rect[1],
+                "x1": cover_rect[2],
+                "y1": cover_rect[3],
+                "text_rect": text_rect,
+                "cover_rect": cover_rect,
+            })
+    return merged
+
+
+def block_overlaps_card(block: Dict[str, Any], card_options: List[Dict[str, Any]]) -> bool:
+    """True when a text overlay would collide with a card-logo dropdown."""
+    block_rect = [block.get("x0", 0), block.get("y0", 0), block.get("x1", 0), block.get("y1", 0)]
+    for card in card_options:
+        card_rect = [card.get("x0", 0), card.get("y0", 0), card.get("x1", 0), card.get("y1", 0)]
+        if _rects_overlap(block_rect, card_rect, iou_threshold=0.2):
+            return True
+    return False

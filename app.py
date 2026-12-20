@@ -1,3 +1,4 @@
+import utils.session
 import os
 import sys
 import time
@@ -22,12 +23,18 @@ import importlib
 import pdf_engine
 importlib.reload(pdf_engine)
 from pdf_engine import (
+import utils.transport
     get_pdf_page_count,
     render_pdf_page_image,
     extract_page_text_blocks,
     apply_edits_and_export,
     detect_end_table_rows,
-    duplicate_table_row_and_shift
+    duplicate_table_row_and_shift,
+    detect_card_options,
+    merge_card_options_with_swaps,
+    block_overlaps_card,
+    compute_card_cover_rect,
+    get_card_logo_path,
 )
 
 # Page Setup: Clean Full-Width View without Sidebar Clutter
@@ -48,6 +55,7 @@ def reset_document_state():
     st.session_state.current_page_idx = 0
     st.session_state.active_edits = []
     st.session_state.row_ops = []
+    st.session_state.card_swaps = []
     st.session_state.preview_bytes = None
     st.session_state["uploaded_via_uploader"] = False
 
@@ -84,6 +92,7 @@ def build_edit_state() -> dict:
         "page_idx": st.session_state.current_page_idx,
         "active_edits": st.session_state.active_edits,
         "row_ops": st.session_state.row_ops,
+        "card_swaps": st.session_state.card_swaps,
     }
 
 
@@ -106,6 +115,7 @@ def restore_session_from_db(doc_id: str) -> bool:
     orig_bytes, edit_state = loaded
     row_ops = list(edit_state.get("row_ops") or [])
     active_edits = list(edit_state.get("active_edits") or [])
+    card_swaps = list(edit_state.get("card_swaps") or [])
 
     curr_bytes = orig_bytes
     for op in row_ops:
@@ -124,13 +134,14 @@ def restore_session_from_db(doc_id: str) -> bool:
                 temp_row.unlink(missing_ok=True)
 
     preview_bytes = None
-    if active_edits:
+    if active_edits or card_swaps:
         temp_edit = DATA_DIR / f"temp_restore_edit_{int(time.time() * 1000)}.pdf"
         try:
             apply_edits_and_export(
                 source_pdf=curr_bytes,
                 edits=active_edits,
                 output_path=temp_edit,
+                card_swaps=card_swaps,
             )
             if temp_edit.exists():
                 preview_bytes = temp_edit.read_bytes()
@@ -145,6 +156,7 @@ def restore_session_from_db(doc_id: str) -> bool:
     st.session_state.current_page_idx = int(edit_state.get("page_idx", 0))
     st.session_state.row_ops = row_ops
     st.session_state.active_edits = active_edits
+    st.session_state.card_swaps = card_swaps
     st.session_state.preview_bytes = preview_bytes
     return True
 
@@ -166,6 +178,8 @@ if "active_edits" not in st.session_state:
     st.session_state.active_edits = []
 if "row_ops" not in st.session_state:
     st.session_state.row_ops = []
+if "card_swaps" not in st.session_state:
+    st.session_state.card_swaps = []
 if "preview_bytes" not in st.session_state:
     st.session_state.preview_bytes = None
 if "pending_toast" not in st.session_state:
@@ -334,6 +348,7 @@ if st.session_state.current_pdf_bytes is None:
         st.session_state.current_page_idx = 0
         st.session_state.active_edits = []
         st.session_state.row_ops = []
+        st.session_state.card_swaps = []
         st.session_state.preview_bytes = None
         st.session_state["uploaded_via_uploader"] = True
         persist_current_session()
@@ -379,6 +394,7 @@ else:
                         st.session_state.preview_bytes = None
                         st.session_state.active_edits = []
                         st.session_state.row_ops = []
+                        st.session_state.card_swaps = []
                         st.session_state.pending_toast = "↺ Document reset to original."
                         persist_current_session()
                         st.rerun()
@@ -434,6 +450,7 @@ else:
                 if st.button("🔄 Reset to Original PDF", use_container_width=True):
                     st.session_state.preview_bytes = None
                     st.session_state.active_edits = []
+                    st.session_state.card_swaps = []
                     st.session_state.pending_toast = "↺ Edits cleared; reverted to original PDF."
                     persist_current_session()
                     st.rerun()
@@ -444,6 +461,16 @@ else:
         img_page, page_w, page_h = render_pdf_page_image(source_bytes, page_number=curr_page, dpi=160)
         detected_blocks = extract_page_text_blocks(source_bytes, page_number=curr_page)
         end_table_rows = detect_end_table_rows(source_bytes, page_number=curr_page)
+        detected_cards = detect_card_options(source_bytes, page_number=curr_page)
+        card_options = merge_card_options_with_swaps(
+            detected_cards,
+            st.session_state.card_swaps,
+            curr_page,
+        )
+        detected_blocks = [
+            blk for blk in detected_blocks
+            if not block_overlaps_card(blk, card_options)
+        ]
 
     # Prepare page image base64 for direct interactive visual canvas
     buffered = io.BytesIO()
@@ -456,18 +483,28 @@ else:
     st.session_state.pending_highlight_y = None
     st.session_state.pending_scroll_top = False
 
+    def _logo_b64(brand: str) -> str:
+        return base64.b64encode(get_card_logo_path(brand).read_bytes()).decode()
+
+    card_logos_b64 = {
+        "visa": _logo_b64("visa"),
+        "mastercard": _logo_b64("mastercard"),
+    }
+
     # Direct In-Place Visual PDF Canvas Editor
-    if detected_blocks:
+    if detected_blocks or card_options:
         canvas_result = canvas_editor_component(
             image_base64=img_b64,
             blocks=detected_blocks,
             end_rows=end_table_rows,
+            card_options=card_options,
+            card_logos=card_logos_b64,
             page_width=page_w,
             page_height=page_h,
             theme_mode="light",
             highlight_y=highlight_y,
             scroll_top=scroll_top,
-            key=f"canvas_editor_p{curr_page}_{doc_token}_{len(st.session_state.active_edits)}_{len(detected_blocks)}"
+            key=f"canvas_editor_p{curr_page}_{doc_token}_{len(st.session_state.active_edits)}_{len(st.session_state.card_swaps)}_{len(detected_blocks)}_{len(card_options)}"
         )
 
         if canvas_result and isinstance(canvas_result, dict):
@@ -490,6 +527,7 @@ else:
                         st.session_state.current_pdf_bytes = new_pdf_bytes
                         st.session_state.preview_bytes = None
                         st.session_state.active_edits = []
+                        st.session_state.card_swaps = []
                         st.session_state.row_ops.append({"page": curr_page, "row_data": row_data})
                         st.session_state.pending_highlight_y = float(
                             row_data.get("btn_y", row_data.get("y0", 0))
@@ -506,8 +544,9 @@ else:
 
             # 2. APPLY EDITS: Save text edits to PDF
             elif act == "apply":
-                canvas_edits = canvas_result.get("edits", [])
-                if canvas_edits:
+                canvas_edits = canvas_result.get("edits", []) or []
+                canvas_card_swaps = canvas_result.get("card_swaps", []) or []
+                if canvas_edits or canvas_card_swaps:
                     processed_edits = []
                     for ed in canvas_edits:
                         orig_text = ed.get("original_text", "")
@@ -525,19 +564,55 @@ else:
                         ed["page"] = curr_page
                         processed_edits.append(ed)
 
+                    processed_swaps = []
+                    for swap in canvas_card_swaps:
+                        brand = str(swap.get("brand", "")).strip().lower()
+                        if brand not in ("visa", "mastercard"):
+                            continue
+                        text_rect = swap.get("text_rect") or swap.get("rect")
+                        if not text_rect:
+                            continue
+                        cover_rect = compute_card_cover_rect(
+                            text_rect=list(text_rect),
+                            brand=brand,
+                            page_width=page_w,
+                            page_height=page_h,
+                            previous_cover=swap.get("cover_rect"),
+                        )
+                        processed_swaps.append({
+                            "id": swap.get("id"),
+                            "page": curr_page,
+                            "brand": brand,
+                            "original_brand": swap.get("original_brand"),
+                            "original_text": swap.get("original_text", ""),
+                            "text_rect": list(text_rect),
+                            "cover_rect": cover_rect,
+                        })
+
+                    applied_count = len(processed_edits) + len(processed_swaps)
                     temp_out = DATA_DIR / f"temp_canvas_edit_{int(time.time())}.pdf"
-                    with st.spinner(f"Applying {len(processed_edits)} edit(s) to page {curr_page + 1} of {total_pages}…"):
+                    with st.spinner(f"Applying {applied_count} edit(s) to page {curr_page + 1} of {total_pages}…"):
                         apply_edits_and_export(
                             source_pdf=source_bytes,
                             edits=processed_edits,
-                            output_path=temp_out
+                            output_path=temp_out,
+                            card_swaps=processed_swaps,
                         )
                     st.session_state.preview_bytes = temp_out.read_bytes()
                     st.session_state.active_edits.extend(processed_edits)
+                    if processed_swaps:
+                        remaining = [
+                            existing for existing in st.session_state.card_swaps
+                            if not (
+                                int(existing.get("page", -1)) == curr_page
+                                and existing.get("id") in {s.get("id") for s in processed_swaps}
+                            )
+                        ]
+                        st.session_state.card_swaps = remaining + processed_swaps
                     if temp_out.exists():
                         temp_out.unlink()
                     st.session_state.pending_toast = {
-                        "message": f"{len(processed_edits)} edit(s) applied to PDF!",
+                        "message": f"{applied_count} edit(s) applied to PDF!",
                         "icon": ":material/thumb_up:",
                     }
                     persist_current_session()
