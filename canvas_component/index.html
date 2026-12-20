@@ -268,12 +268,92 @@
     transform: translateY(-50%) scale(1.18);
     box-shadow: 0 4px 14px rgba(37, 99, 235, 0.65);
   }
+
+  .card-box {
+    position: absolute;
+    cursor: pointer;
+    border: 1.5px dashed rgba(37, 99, 235, 0.55);
+    background: rgba(255, 255, 255, 0.92);
+    border-radius: 4px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 1px 4px;
+    overflow: visible;
+  }
+  .card-box:hover, .card-box.open {
+    border-color: #2563EB;
+    background: rgba(239, 246, 255, 0.92);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+    z-index: 80;
+  }
+  .card-box.modified {
+    border: 1.5px solid #2563EB;
+    background: #FFFFFF;
+  }
+  .card-box img.card-preview {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+  }
+  .card-box .card-hint {
+    font-size: 10px;
+    font-weight: 700;
+    color: #1D4ED8;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .card-dropdown {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    width: 176px;
+    min-width: 176px;
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
+    padding: 4px;
+    display: none;
+    z-index: 120;
+  }
+  .card-box.open .card-dropdown {
+    display: block;
+  }
+  .card-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    color: #0F172A;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .card-option:hover, .card-option.selected {
+    background: #EFF6FF;
+  }
+  .card-option img {
+    width: 42px;
+    height: 20px;
+    object-fit: contain;
+    flex-shrink: 0;
+  }
+  .card-option span {
+    white-space: nowrap;
+  }
 </style>
 </head>
 <body>
   <div id="editor-header" class="editor-header">
     <div class="header-info">
-      <span>✏️ <strong>Direct Visual PDF Editor:</strong> Click any text directly on the document to edit in-place.</span>
+      <span>✏️ <strong>Direct Visual PDF Editor:</strong> Click any text to edit. Card labels open a Visa / Mastercard logo dropdown.</span>
       <span id="badge-count" class="badge-count" style="display: none;">0 Modified</span>
     </div>
     <div class="header-actions">
@@ -292,6 +372,9 @@
 <script>
   let currentArgs = null;
   let modifiedValues = {};
+  let modifiedCards = {};
+  let cardLogos = {};
+  let cardOutsideClickBound = false;
 
   function sendToStreamlit(type, data = {}) {
     window.parent.postMessage({
@@ -307,7 +390,7 @@
   }
 
   function updateHeaderState() {
-    const count = Object.keys(modifiedValues).length;
+    const count = Object.keys(modifiedValues).length + Object.keys(modifiedCards).length;
     const badge = document.getElementById("badge-count");
     const btnApply = document.getElementById("btn-apply");
     const btnReset = document.getElementById("btn-reset");
@@ -329,6 +412,7 @@
   function renderPage(args) {
     currentArgs = args;
     const { image_base64, blocks, page_width, page_height, theme_mode } = args;
+    cardLogos = args.card_logos || {};
 
     const header = document.getElementById("editor-header");
     if (theme_mode === "light") {
@@ -347,6 +431,7 @@
       const layer = document.getElementById("overlays-layer");
       layer.innerHTML = "";
       modifiedValues = {};
+      modifiedCards = {};
       updateHeaderState();
       requestAnimationFrame(() => wrapper.classList.add("visible"));
 
@@ -454,6 +539,96 @@
         layer.appendChild(box);
       });
 
+      const cardOptions = args.card_options || [];
+      cardOptions.forEach((card) => {
+        const box = document.createElement("div");
+        box.className = "card-box";
+        box.id = "card-" + card.id;
+
+        const left = (card.x0 / page_width) * 100;
+        const top = (card.y0 / page_height) * 100;
+        const width = ((card.x1 - card.x0) / page_width) * 100;
+        const height = ((card.y1 - card.y0) / page_height) * 100;
+        box.style.left = left + "%";
+        box.style.top = top + "%";
+        box.style.width = Math.max(width, 7.2) + "%";
+        box.style.height = Math.max(height, 2.2) + "%";
+        box.title = "Choose Visa or Mastercard logo";
+
+        const preview = document.createElement("img");
+        preview.className = "card-preview";
+        preview.alt = card.brand || "card";
+        preview.style.display = "none";
+
+        const hint = document.createElement("span");
+        hint.className = "card-hint";
+        hint.textContent = (card.brand === "mastercard" ? "Mastercard" : "Visa") + " ▾";
+
+        const dropdown = document.createElement("div");
+        dropdown.className = "card-dropdown";
+
+        ["visa", "mastercard"].forEach((brand) => {
+          const opt = document.createElement("button");
+          opt.type = "button";
+          opt.className = "card-option" + (brand === card.brand ? " selected" : "");
+          const img = document.createElement("img");
+          if (cardLogos[brand]) {
+            img.src = "data:image/png;base64," + cardLogos[brand];
+            img.alt = brand;
+          }
+          const label = document.createElement("span");
+          label.textContent = brand === "visa" ? "Visa" : "Mastercard";
+          opt.appendChild(img);
+          opt.appendChild(label);
+          opt.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropdown.querySelectorAll(".card-option").forEach((el) => el.classList.remove("selected"));
+            opt.classList.add("selected");
+            if (cardLogos[brand]) {
+              preview.src = "data:image/png;base64," + cardLogos[brand];
+              preview.style.display = "block";
+              hint.textContent = "";
+            }
+            box.classList.add("modified");
+            box.classList.remove("open");
+            modifiedCards[card.id] = {
+              id: card.id,
+              page: card.page || 0,
+              brand: brand,
+              original_brand: card.brand,
+              original_text: card.text || "",
+              text_rect: card.text_rect || [card.x0, card.y0, card.x1, card.y1],
+              cover_rect: card.cover_rect || null,
+              rect: [card.x0, card.y0, card.x1, card.y1]
+            };
+            updateHeaderState();
+          });
+          dropdown.appendChild(opt);
+        });
+
+        box.appendChild(preview);
+        box.appendChild(hint);
+        box.appendChild(dropdown);
+
+        box.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const wasOpen = box.classList.contains("open");
+          document.querySelectorAll(".card-box.open").forEach((el) => el.classList.remove("open"));
+          if (!wasOpen) box.classList.add("open");
+        });
+
+        layer.appendChild(box);
+      });
+
+      if (!cardOutsideClickBound) {
+        document.addEventListener("click", () => {
+          document.querySelectorAll(".card-box.open").forEach((el) => el.classList.remove("open"));
+        });
+        cardOutsideClickBound = true;
+      }
+
       // Render Add Row buttons on detected table end rows
       const endRows = args.end_rows || [];
       endRows.forEach((row, rIdx) => {
@@ -514,11 +689,13 @@
   // Header Actions
   document.getElementById("btn-apply").addEventListener("click", () => {
     const edits = Object.values(modifiedValues);
-    if (edits.length > 0) {
+    const cardSwaps = Object.values(modifiedCards);
+    if (edits.length > 0 || cardSwaps.length > 0) {
       sendToStreamlit("streamlit:setComponentValue", {
         value: {
           action: "apply",
           edits: edits,
+          card_swaps: cardSwaps,
           timestamp: Date.now()
         }
       });
@@ -528,6 +705,7 @@
   document.getElementById("btn-reset").addEventListener("click", () => {
     if (confirm("Discard all pending visual edits on this page?")) {
       modifiedValues = {};
+      modifiedCards = {};
       const layer = document.getElementById("overlays-layer");
       const modifiedBoxes = layer.querySelectorAll(".overlay-box.modified");
       modifiedBoxes.forEach(b => {
@@ -538,6 +716,19 @@
           const blkId = b.id.replace("blk-", "");
           const origBlk = currentArgs.blocks.find(x => x.id === blkId);
           if (origBlk) inp.value = origBlk.text;
+        }
+      });
+        const modifiedCardBoxes = layer.querySelectorAll(".card-box.modified");
+      modifiedCardBoxes.forEach(b => {
+        b.classList.remove("modified");
+        b.classList.remove("open");
+        const cardId = b.id.replace("card-", "");
+        const origCard = (currentArgs.card_options || []).find(x => x.id === cardId);
+        const preview = b.querySelector("img.card-preview");
+        const hint = b.querySelector(".card-hint");
+        if (preview) preview.style.display = "none";
+        if (hint && origCard) {
+          hint.textContent = (origCard.brand === "mastercard" ? "Mastercard" : "Visa") + " ▾";
         }
       });
       updateHeaderState();
